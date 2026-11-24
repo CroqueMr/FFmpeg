@@ -3438,8 +3438,20 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
     // after starting the base-layer frame we know which layers will be decoded,
     // so we can now figure out which NALUs to wait for before we can call
     // ff_thread_finish_setup()
-    if (l == &s->layers[0])
+    if (l == &s->layers[0]) {
         s->finish_setup_nal_idx = find_finish_setup_nal(s);
+        // setup ends at a later layer's first slice: hold back the slice data
+        // until then, so the next frame thread does not wait for this picture
+        s->defer_slices = s->avctx->active_thread_type == FF_THREAD_FRAME &&
+                          !s->avctx->hwaccel &&
+                          s->finish_setup_nal_idx > nal_idx;
+    }
+
+    if (s->defer_slices) {
+        HEVCDeferredLayer *dl = &s->deferred_layers[l - s->layers];
+        memcpy(dl->rps, s->rps, sizeof(dl->rps));
+        av_refstruct_replace(&dl->pps, s->pps);
+    }
 
     if (nal_idx >= s->finish_setup_nal_idx)
         ff_thread_finish_setup(s->avctx);
@@ -3569,6 +3581,106 @@ static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
     return 0;
 }
 
+static int defer_slice(HEVCContext *s, unsigned layer_idx, unsigned nal_idx,
+                       const GetBitContext *gb)
+{
+    HEVCDeferredSlice *d;
+
+    if (s->nb_deferred >= s->deferred_size) {
+        unsigned size = FFMAX(2 * s->deferred_size, 8);
+        d = av_realloc_array(s->deferred, size, sizeof(*d));
+        if (!d)
+            return AVERROR(ENOMEM);
+        s->deferred = d;
+        s->deferred_size = size;
+    }
+
+    d = &s->deferred[s->nb_deferred++];
+    d->sh = s->sh;
+    d->own_short_term_rps = s->sh.short_term_rps == &s->sh.slice_rps;
+    d->gb = *gb;
+    d->nal_idx = nal_idx;
+    d->layer_idx = layer_idx;
+    d->nal_unit_type = s->nal_unit_type;
+    d->temporal_id = s->temporal_id;
+    d->nuh_layer_id = s->nuh_layer_id;
+
+    // the entry point arrays go with the slice; the next header makes its own
+    s->sh.entry_point_offset = NULL;
+    s->sh.offset = NULL;
+    s->sh.size = NULL;
+
+    // a dependent slice segment after this one takes its header as read
+    s->slice_initialized = 1;
+
+    return 0;
+}
+
+static int decode_deferred_slices(HEVCContext *s)
+{
+    // cur_layer is the last layer whose header was read, not one decoded
+    int decoded_layer = -1;
+    int ret = 0;
+
+    for (unsigned i = 0; i < s->nb_deferred; i++) {
+        HEVCDeferredSlice *d = &s->deferred[i];
+        HEVCDeferredLayer *dl = &s->deferred_layers[d->layer_idx];
+        HEVCLayerContext *l = &s->layers[d->layer_idx];
+        GetBitContext gb = d->gb;
+        int err;
+
+        av_freep(&s->sh.entry_point_offset);
+        av_freep(&s->sh.offset);
+        av_freep(&s->sh.size);
+        s->sh = d->sh;
+        if (d->own_short_term_rps)
+            s->sh.short_term_rps = &s->sh.slice_rps;
+        d->sh.entry_point_offset = NULL;
+        d->sh.offset = NULL;
+        d->sh.size = NULL;
+
+        if (ret < 0 || !l->cur_frame)
+            continue;
+
+        // switching to a new layer, mark previous layer's frame (if any) as done
+        if (decoded_layer >= 0 && decoded_layer != d->layer_idx &&
+            s->layers[decoded_layer].cur_frame)
+            ff_progress_frame_report(&s->layers[decoded_layer].cur_frame->tf, INT_MAX);
+        decoded_layer = d->layer_idx;
+
+        s->cur_layer = d->layer_idx;
+        s->cur_frame = l->cur_frame;
+        s->nal_unit_type = d->nal_unit_type;
+        s->temporal_id = d->temporal_id;
+        s->nuh_layer_id = d->nuh_layer_id;
+        av_refstruct_replace(&s->pps, dl->pps);
+        memcpy(s->rps, dl->rps, sizeof(s->rps));
+        if (s->sh.first_slice_in_pic_flag) {
+            s->slice_idx = 0;
+            if (s->pps->tiles_enabled_flag)
+                s->local_ctx[0].end_of_tiles_x = s->pps->column_width[0] << s->pps->sps->log2_ctb_size;
+        }
+        // the independent segment before it failed: so does a dependent one
+        if (s->sh.dependent_slice_segment_flag && !s->slice_initialized)
+            continue;
+        s->slice_initialized = 0;
+
+        err = decode_slice_data(s, l, &s->pkt.nals[d->nal_idx], &gb);
+        if (err == AVERROR_INVALIDDATA &&
+            !(s->avctx->err_recognition & AV_EF_EXPLODE)) {
+            av_log(s->avctx, AV_LOG_WARNING,
+                   "Skipping invalid undecodable NALU: %d\n", d->nal_unit_type);
+        } else if (err < 0) {
+            av_log(s->avctx, AV_LOG_WARNING,
+                   "Error parsing NAL unit #%u.\n", d->nal_idx);
+            ret = err;
+        }
+    }
+    s->nb_deferred = 0;
+
+    return ret;
+}
+
 static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
 {
     const int layer_idx = s->vps ? s->vps->layer_idx[s->nuh_layer_id] : 0;
@@ -3609,9 +3721,11 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
         s->skipping_frame = 0;
 
     // switching to a new layer, mark previous layer's frame (if any) as done
+    // (a deferred picture is marked when its data has been decoded)
     if (s->cur_layer != layer_idx &&
         s->layers[s->cur_layer].cur_frame &&
-        s->avctx->active_thread_type == FF_THREAD_FRAME)
+        s->avctx->active_thread_type == FF_THREAD_FRAME &&
+        !s->defer_slices)
         ff_progress_frame_report(&s->layers[s->cur_layer].cur_frame->tf, INT_MAX);
 
     s->cur_layer = layer_idx;
@@ -3637,6 +3751,9 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
                s->first_nal_type, s->nal_unit_type);
         return AVERROR_INVALIDDATA;
     }
+
+    if (s->defer_slices)
+        return defer_slice(s, layer_idx, nal_idx, gb);
 
     ret = decode_slice_data(s, l, &s->pkt.nals[nal_idx], gb);
     if (ret < 0)
@@ -3749,6 +3866,8 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
     s->last_eos = s->eos;
     s->eos = 0;
     s->slice_initialized = 0;
+    s->defer_slices = 0;
+    s->nb_deferred = 0;
     if (s->last_eos)
         decode_reset_recovery_point(s);
 
@@ -3837,6 +3956,12 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
     }
 
 fail:
+    if (s->nb_deferred) {
+        int err = decode_deferred_slices(s);
+        if (ret >= 0)
+            ret = err;
+    }
+
     for (int i = 0; i < FF_ARRAY_ELEMS(s->layers); i++) {
         HEVCLayerContext *l = &s->layers[i];
 
@@ -4014,6 +4139,10 @@ static av_cold int hevc_decode_free(AVCodecContext *avctx)
     av_freep(&s->sh.entry_point_offset);
     av_freep(&s->sh.offset);
     av_freep(&s->sh.size);
+
+    av_freep(&s->deferred);
+    for (int i = 0; i < FF_ARRAY_ELEMS(s->deferred_layers); i++)
+        av_refstruct_unref(&s->deferred_layers[i].pps);
 
     av_freep(&s->local_ctx);
 
