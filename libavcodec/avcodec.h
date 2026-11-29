@@ -2802,6 +2802,23 @@ int av_parser_parse2(AVCodecParserContext *s,
                      int64_t pts, int64_t dts,
                      int64_t pos);
 
+struct AVDOVIMetadata;
+struct AVCodecParameters;
+typedef struct AVDOVIPacketParser AVDOVIPacketParser;
+
+/** Parse the RPU in one HEVC access unit without decoding pixels.
+ * Return the allocated metadata size, 0 if no RPU exists, or a negative error.
+ * The caller frees *metadata with av_free(). If parser is non-NULL, its state
+ * follows consecutive packets from one stream; free it before seeking or
+ * changing streams. A NULL parser only accepts self-contained RPUs.
+ * Requires the HEVC parser to be enabled.
+ */
+int av_hevc_packet_dovi_metadata(AVDOVIPacketParser **parser,
+                                 const struct AVCodecParameters *par,
+                                 const AVPacket *packet,
+                                 struct AVDOVIMetadata **metadata);
+void av_hevc_packet_dovi_parser_free(AVDOVIPacketParser **parser);
+
 void av_parser_close(AVCodecParserContext *s);
 
 /**

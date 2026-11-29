@@ -23,6 +23,8 @@
 #include "libavutil/common.h"
 #include "libavutil/mem.h"
 
+#include "libavcodec/codec_par.h"
+#include "libavcodec/dovi_rpu.h"
 #include "libavcodec/golomb.h"
 #include "libavcodec/parser_internal.h"
 #include "libavcodec/h2645_parse.h"
@@ -346,6 +348,82 @@ static int hevc_parse(AVCodecParserContext *s, AVCodecContext *avctx,
     *poutbuf      = buf;
     *poutbuf_size = buf_size;
     return next;
+}
+
+struct AVDOVIPacketParser {
+    H2645Packet pkt;
+    DOVIContext dovi;
+};
+
+void av_hevc_packet_dovi_parser_free(AVDOVIPacketParser **parser)
+{
+    if (!parser || !*parser)
+        return;
+    ff_dovi_ctx_unref(&(*parser)->dovi);
+    ff_h2645_packet_uninit(&(*parser)->pkt);
+    av_freep(parser);
+}
+
+int av_hevc_packet_dovi_metadata(AVDOVIPacketParser **parser,
+                                 const AVCodecParameters *par,
+                                 const AVPacket *packet, AVDOVIMetadata **metadata)
+{
+    AVDOVIPacketParser local = { 0 };
+    AVDOVIPacketParser *state = &local;
+    const H2645NAL *rpu = NULL;
+    const AVPacketSideData *config;
+    int length_size, flags, ret;
+
+    if (!metadata)
+        return AVERROR(EINVAL);
+    *metadata = NULL;
+    if (!par || par->codec_id != AV_CODEC_ID_HEVC || !packet ||
+        !packet->data || packet->size <= 0)
+        return AVERROR(EINVAL);
+
+    if (parser) {
+        if (!*parser && !(*parser = av_mallocz(sizeof(**parser))))
+            return AVERROR(ENOMEM);
+        state = *parser;
+    }
+    config = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                     AV_PKT_DATA_DOVI_CONF);
+    if (config && config->size >= sizeof(state->dovi.cfg))
+        state->dovi.cfg = *(const AVDOVIDecoderConfigurationRecord *)config->data;
+
+    length_size = par->extradata_size >= 23 && par->extradata[0] == 1 ?
+                  (par->extradata[21] & 3) + 1 : 0;
+    flags = length_size ? H2645_FLAG_IS_NALFF : 0;
+    ret = ff_h2645_packet_split(&state->pkt, packet->data, packet->size, NULL,
+                                length_size, AV_CODEC_ID_HEVC, flags);
+    if (ret < 0)
+        goto end;
+    for (int i = 0; i < state->pkt.nb_nals; ++i) {
+        const H2645NAL *nal = &state->pkt.nals[i];
+        if (nal->type != HEVC_NAL_UNSPEC62 || nal->nuh_layer_id || nal->temporal_id)
+            continue;
+        if (rpu || nal->size <= 2) {
+            ret = AVERROR_INVALIDDATA;
+            goto end;
+        }
+        rpu = nal;
+    }
+    ret = 0;
+    if (rpu) {
+        ret = ff_dovi_rpu_parse(&state->dovi, rpu->data + 2, rpu->size - 2,
+                                AV_EF_CRCCHECK | AV_EF_EXPLODE);
+        if (ret >= 0)
+            ret = ff_dovi_get_metadata(&state->dovi, metadata);
+    }
+end:
+    // A missing or damaged RPU breaks the previous-reference proof.
+    if (ret <= 0)
+        ff_dovi_ctx_flush(&state->dovi);
+    if (!parser) {
+        ff_dovi_ctx_unref(&local.dovi);
+        ff_h2645_packet_uninit(&local.pkt);
+    }
+    return ret;
 }
 
 static void hevc_parser_close(AVCodecParserContext *s)
