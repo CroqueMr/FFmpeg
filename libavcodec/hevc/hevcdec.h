@@ -487,6 +487,26 @@ typedef struct HEVCLayerContext {
     struct AVRefStructPool *rpl_tab_pool;
 } HEVCLayerContext;
 
+/** A slice whose data waits until every layer of its access unit has started
+ * its picture (frame threading over several layers). */
+typedef struct HEVCDeferredSlice {
+    SliceHeader sh;
+    // sh.short_term_rps pointed at sh.slice_rps
+    int own_short_term_rps;
+    GetBitContext gb;
+    unsigned nal_idx;
+    unsigned layer_idx;
+    enum HEVCNALUnitType nal_unit_type;
+    int temporal_id;
+    int nuh_layer_id;
+} HEVCDeferredSlice;
+
+/** The per-picture state a deferred slice of one layer decodes against. */
+typedef struct HEVCDeferredLayer {
+    RefPicList rps[NB_RPS_TYPE];
+    const HEVCPPS *pps; ///< RefStruct reference
+} HEVCDeferredLayer;
+
 typedef struct HEVCContext {
     const AVClass *c;  // needed by private avoptions
     AVCodecContext *avctx;
@@ -560,6 +580,14 @@ typedef struct HEVCContext {
     // index in pkt.nals of the NAL unit after which we can call
     // ff_thread_finish_setup()
     unsigned finish_setup_nal_idx;
+
+    // multilayer frame threading: slice data waits until every layer's
+    // picture has started, so the next frame thread is not held back
+    int defer_slices;
+    HEVCDeferredSlice *deferred;
+    unsigned nb_deferred;
+    unsigned deferred_size;
+    HEVCDeferredLayer deferred_layers[HEVC_VPS_MAX_LAYERS];
 
     int is_nalff;           ///< this flag is != 0 if bitstream is encapsulated
                             ///< as a format defined in 14496-15
