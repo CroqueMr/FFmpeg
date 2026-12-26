@@ -38,6 +38,11 @@ fate-codec_desc: libavcodec/tests/codec_desc$(EXESUF)
 fate-codec_desc: CMD = run libavcodec/tests/codec_desc$(EXESUF)
 fate-codec_desc: CMP = null
 
+FATE_LIBAVCODEC-$(CONFIG_DOVI_RPU_BSF) += fate-dovi-l11
+fate-dovi-l11: libavcodec/tests/dovi_l11$(EXESUF)
+fate-dovi-l11: CMD = run libavcodec/tests/dovi_l11$(EXESUF)
+fate-dovi-l11: REF = /dev/null
+
 FATE_LIBAVCODEC-$(CONFIG_GOLOMB) += fate-golomb
 fate-golomb: libavcodec/tests/golomb$(EXESUF)
 fate-golomb: CMD = run libavcodec/tests/golomb$(EXESUF)

@@ -543,9 +543,9 @@ static void generate_ext_v2(PutBitContext *pb, const AVDOVIDmData *dm)
         break;
     case 11:
         put_bits(pb, 8, dm->l11.content_type);
-        put_bits(pb, 4, dm->l11.whitepoint);
-        put_bits(pb, 1, dm->l11.reference_mode_flag);
         put_bits(pb, 3, 0); /* reserved */
+        put_bits(pb, 1, dm->l11.reference_mode_flag);
+        put_bits(pb, 4, dm->l11.whitepoint);
         put_bits(pb, 8, 0); /* reserved */
         put_bits(pb, 8, 0); /* reserved */
         break;

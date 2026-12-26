@@ -258,9 +258,9 @@ static int parse_ext_v2(DOVIContext *s, GetBitContext *gb, AVDOVIDmData *dm,
         break;
     case 11:
         dm->l11.content_type = get_bits(gb, 8);
-        dm->l11.whitepoint = get_bits(gb, 4);
-        dm->l11.reference_mode_flag = get_bits1(gb);
         skip_bits(gb, 3); /* reserved */
+        dm->l11.reference_mode_flag = get_bits1(gb);
+        dm->l11.whitepoint = get_bits(gb, 4);
         skip_bits(gb, 8); /* reserved */
         skip_bits(gb, 8); /* reserved */
         break;
