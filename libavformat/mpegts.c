@@ -3218,7 +3218,7 @@ static int handle_packet(MpegTSContext *ts, const uint8_t *packet, int64_t pos)
     pid = AV_RB16(packet + 1) & 0x1fff;
     is_start = packet[1] & 0x40;
     tss = ts->pids[pid];
-    if (ts->auto_guess && !tss && is_start) {
+    if (ts->auto_guess && !tss && is_start && pid != NULL_PID) {
         add_pes_stream(ts, pid, -1);
         tss = ts->pids[pid];
     }
