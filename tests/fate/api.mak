@@ -34,6 +34,11 @@ fate-api-threadmessage: $(APITESTSDIR)/api-threadmessage-test$(EXESUF)
 fate-api-threadmessage: CMD = run $(APITESTSDIR)/api-threadmessage-test$(EXESUF) 3 10 30 50 2 20 40
 fate-api-threadmessage: CMP = null
 
+FATE_API_LIBAVFORMAT-$(CONFIG_MPEGTS_DEMUXER) += fate-api-mpegts-null
+fate-api-mpegts-null: $(APITESTSDIR)/api-mpegts-null-test$(EXESUF)
+fate-api-mpegts-null: CMD = run $(APITESTSDIR)/api-mpegts-null-test$(EXESUF)
+fate-api-mpegts-null: CMP = null
+
 FATE_API_SAMPLES-$(CONFIG_AVFORMAT) += $(FATE_API_SAMPLES_LIBAVFORMAT-yes)
 
 ifdef SAMPLES
